@@ -1,0 +1,791 @@
+import axios, {
+  AxiosInstance,
+  AxiosResponse,
+  CancelTokenSource,
+  isCancel
+} from 'axios'
+import { ElMessage as Message, ElMessageBox } from 'element-plus'
+import router from '../router'
+import type { ApiResponse, AiChatRequest, AiChatResponse, AiChatResponseData, AiPatentSearchResponse, AvatarUploadResponse, ChatAskResponse, ChatCreateSessionRequest, ChatMessage, ChatMessageResponse, ChatSession, ChatSessionResponse, CreateRequirementParams, CreateTransformationParams, CreateUserPatentParams, DashboardScreenResponse, Expert, ExpertQueryParams, FullUserInfo, GenerateValuationParams, MatchedExpert, MatchedPatent, Pageable, PatentBase, PatentCategory, PatentCategoryOption, PatentDataset, PatentDatasetSearchResponse, PatentEsDetailResponse, PatentEsHit, PatentEsSummaryResponse, PatentQueryParams, PersistedAiChatRequest, PersistExpertMatchParams, PersistPatentMatchParams, QueryValuationParams, RequestConfig, Requirement, TransformationResult, UpdateUserPatentParams, UpdateUserProfileParams, UpdateValuationParam, UserPatent, UserPatentQueryParams, UserProfile, ValuationReport } from '../types'
+
+// 取消请求token缓存
+const cancelTokenMap = new Map<string, CancelTokenSource>()
+// 请求缓存
+const requestCache = new Map<string, any>()
+// 环境变量中的接口地址
+const BASE_URL = String(import.meta.env.VITE_API_BASE_URL || '/api').replace(/['"]/g, '').trim().replace(/\/+$/, '')
+
+const isApiEnvelope = (value: unknown): value is ApiResponse => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false
+  }
+  return Object.prototype.hasOwnProperty.call(value, 'code')
+}
+
+// 响应数据类型已从 ../types 导入
+
+// 免token接口白名单
+const NO_TOKEN_WHITELIST = [
+  '/auth/login',
+  '/auth/register'
+]
+
+// 检查token是否即将过期（在过期前5分钟提醒）
+const isTokenExpiringSoon = (token: string): boolean => {
+  try {
+    const payload = JSON.parse(atob(token.split('.')[1]))
+    const exp = payload.exp * 1000 // 转换为毫秒
+    const now = Date.now()
+    const fiveMinutes = 5 * 60 * 1000
+    return (exp - now) < fiveMinutes
+  } catch (error) {
+    console.warn('无法解析token过期时间:', error)
+    return false
+  }
+}
+
+// 检查token是否已过期
+const isTokenExpired = (token: string): boolean => {
+  try {
+    const payload = JSON.parse(atob(token.split('.')[1]))
+    const exp = payload.exp * 1000 // 转换为毫秒
+    return Date.now() > exp
+  } catch (error) {
+    console.warn('无法解析token过期时间:', error)
+    return true
+  }
+}
+
+// token状态缓存，避免频繁提示
+let lastTokenState = {
+  token: '',
+  isExpiringSoon: false,
+  isExpired: false,
+  lastChecked: 0
+}
+
+// 检查token状态，只在状态变化时提示
+const checkTokenState = (token: string): { isExpiringSoon: boolean; isExpired: boolean } => {
+  const now = Date.now()
+  const isExpiringSoon = isTokenExpiringSoon(token)
+  const isExpired = isTokenExpired(token)
+  
+  // 如果token相同且5秒内检查过，直接返回缓存状态
+  if (lastTokenState.token === token && 
+      now - lastTokenState.lastChecked < 5000) {
+    return {
+      isExpiringSoon: lastTokenState.isExpiringSoon,
+      isExpired: lastTokenState.isExpired
+    }
+  }
+  
+  // 更新缓存
+  lastTokenState = {
+    token,
+    isExpiringSoon,
+    isExpired,
+    lastChecked: now
+  }
+  
+  return { isExpiringSoon, isExpired }
+}
+
+class ApiService {
+  private axiosInstance: AxiosInstance
+
+  constructor() {
+    this.axiosInstance = axios.create({
+      baseURL: BASE_URL,
+      timeout: 180000,
+      headers: {
+        'Content-Type': 'application/json'
+      }
+    })
+
+    // 请求拦截器
+    this.axiosInstance.interceptors.request.use(
+      (config) => {
+        const typedConfig = config as RequestConfig
+        // 取消重复请求
+        const requestKey = ApiService.getRequestKey(typedConfig)
+        if (cancelTokenMap.has(requestKey)) {
+          cancelTokenMap.get(requestKey)?.cancel('重复请求已取消')
+          cancelTokenMap.delete(requestKey)
+        }
+        // 创建取消token
+        const source = axios.CancelToken.source()
+        typedConfig.cancelToken = source.token
+        cancelTokenMap.set(requestKey, source)
+
+        // 检查是否为免token接口
+        const isNoTokenApi = NO_TOKEN_WHITELIST.some(api => config.url?.includes(api))
+        
+        // 如果是免token接口，直接返回配置，不进行任何token相关处理
+        if (isNoTokenApi) {
+          return config
+        }
+        
+        // 为AI聊天接口设置更长的超时时间（180秒）
+        if (config.url?.includes('/ai/chat')) {
+          // 创建新的配置对象，避免被全局配置覆盖
+          const newConfig = { ...config }
+          newConfig.timeout = 180000 // 180秒
+          return newConfig
+        }
+        
+        // 为需求匹配专利接口设置更长的超时时间（180秒）
+        if (config.url?.includes('/requirements/') && config.url?.includes('/match-patents')) {
+          // 创建新的配置对象，避免被全局配置覆盖
+          const newConfig = { ...config }
+          newConfig.timeout = 180000 // 180秒
+          return newConfig
+        }
+        
+        // 添加token（非免token接口才需要）
+        if (!typedConfig.headers) {
+          typedConfig.headers = {}
+        }
+        
+        const token = localStorage.getItem('token')
+        
+        // 关键：只在token是字符串时才设置请求头
+        if (token && typeof token === 'string') {
+            // 检查token状态（使用缓存机制避免频繁提示）
+            const tokenState = checkTokenState(token)
+            
+            if (tokenState.isExpired) {
+              // token已过期，清除token并提示重新登录
+              localStorage.removeItem('token')
+              if (router.currentRoute.value.path !== '/login') {
+                Message.warning('登录已过期，请重新登录')
+                router.push('/login')
+              }
+              return Promise.reject(new Error('Token已过期'))
+            } else if (tokenState.isExpiringSoon && 
+                      (lastTokenState.token !== token || !lastTokenState.isExpiringSoon)) {
+              // token即将过期，且状态发生变化时才提示
+              Message.info('登录状态即将过期，建议保存当前工作后重新登录')
+            }
+            
+            typedConfig.headers.Authorization = `Bearer ${token}`
+          } else {
+            // token无效时，清除并提示
+            localStorage.removeItem('token')
+          }
+        return config
+      },
+      (error) => {
+        return Promise.reject(error)
+      }
+    )
+
+    // 响应拦截器
+    this.axiosInstance.interceptors.response.use(
+      (response: AxiosResponse<ApiResponse | any>) => {
+        // 移除取消token
+        const requestKey = ApiService.getRequestKey(response.config as RequestConfig)
+        cancelTokenMap.delete(requestKey)
+
+        const res = response.data
+        if (!isApiEnvelope(res)) {
+          if (!(response.config as RequestConfig).noCache) {
+            requestCache.set(requestKey, res)
+          }
+          return res
+        }
+        // 业务逻辑错误处理
+        if (res.code !== 0) {
+          // 业务逻辑层面的401错误（后端返回的code为401）
+          if (res.code === 401) {
+            // 只在用户当前页面需要登录时才提示
+            if (router.currentRoute.value.path !== '/login') {
+              ElMessageBox.confirm(
+                '登录状态已失效，请重新登录',
+                '提示',
+                {
+                  confirmButtonText: '重新登录',
+                  cancelButtonText: '取消',
+                  type: 'warning'
+                }
+              ).then(() => {
+                  localStorage.removeItem('token')
+                  router.push('/login')
+              })
+            }
+            return Promise.reject(new Error('登录状态失效'))
+          }
+          // 业务逻辑层面的403错误
+          if (res.code === 403) {
+            Message.error('无权限执行此操作')
+            return Promise.reject(new Error('无权限执行此操作'))
+          }
+          Message.error(res.message || '请求失败')
+          return Promise.reject(new Error(res.message || '请求失败'))
+        }
+        // 缓存请求结果（如果配置了缓存）
+        if (!(response.config as RequestConfig).noCache) {
+          requestCache.set(requestKey, res.data)
+        }
+        return res.data
+      },
+      async (error) => {
+        // 移除取消token
+        const requestKey = ApiService.getRequestKey(error.config as RequestConfig)
+        cancelTokenMap.delete(requestKey)
+
+        // 处理取消请求
+        if (isCancel(error)) {
+          console.log('请求已取消:', error.message)
+          return Promise.reject(error)
+        }
+
+        // HTTP状态码错误处理
+        if (error.response?.status === 500) {
+          // 500错误：服务器内部错误，直接拒绝，不重试
+          Message.error('服务器内部错误，请稍后重试')
+          return Promise.reject(error)
+        } else if (error.response?.status === 403) {
+          // 403错误：无权限访问
+          if (router.currentRoute.value.path !== '/login') {
+            Message.error('无权限访问，请确认登录状态')
+            localStorage.removeItem('token')
+            router.push('/login')
+          }
+          return Promise.reject(error)
+        } else if (error.response?.status === 401) {
+          // 401错误：登录已过期
+          if (router.currentRoute.value.path !== '/login') {
+            Message.error('登录已过期，请重新登录')
+            localStorage.removeItem('token')
+            router.push('/login')
+          }
+          return Promise.reject(error)
+        }
+
+        // 通用网络错误提示（其他错误也不重试）
+        Message.error('网络异常，请检查网络连接')
+        return Promise.reject(error)
+      }
+    )
+  }
+
+  // 生成请求唯一标识（静态方法，可在拦截器中使用）
+  private static getRequestKey(config: RequestConfig): string {
+    // 安全处理：检查config是否为undefined或null
+    if (!config) {
+      return 'unknown-request'
+    }
+    
+    const { method, url, params, data } = config
+    return [method, url, JSON.stringify(params), JSON.stringify(data)].join('-')
+  }
+
+  // 清除请求缓存
+  public clearCache(): void {
+    requestCache.clear()
+  }
+
+  // GET请求
+  get<T = any>(url: string, params?: any, config?: RequestConfig): Promise<T> {
+    const requestKey = ApiService.getRequestKey({ method: 'get', url, params })
+    // 优先读取缓存
+    if (requestCache.has(requestKey) && !(config?.noCache)) {
+      return Promise.resolve(requestCache.get(requestKey))
+    }
+    return this.axiosInstance.get(url, { params, ...config })
+  }
+
+  // POST请求
+  post<T = any>(url: string, data?: any, config?: RequestConfig): Promise<T> {
+    // POST请求默认不缓存
+    config = { ...config, noCache: true }
+    return this.axiosInstance.post(url, data, config)
+  }
+
+  // PUT请求
+  put<T = any>(url: string, data?: any, config?: RequestConfig): Promise<T> {
+    config = { ...config, noCache: true }
+    return this.axiosInstance.put(url, data, config)
+  }
+
+  // DELETE请求
+  delete<T = any>(url: string, params?: any, config?: RequestConfig): Promise<T> {
+    config = { ...config, noCache: true }
+    return this.axiosInstance.delete(url, { params, ...config })
+  }
+
+
+
+  // 查询专家
+  getExperts(query?: string) {
+    const params: { query?: string } = {}
+    if (query) {
+      params.query = query
+    }
+    return this.get<Expert[]>('/experts', params)
+  }
+
+  // 创建专家
+  createExpert(expertData: Omit<Expert, 'id'>) {
+    return this.post<Expert>('/experts', expertData)
+  }
+
+  // 创建需求
+  createRequirement(requirementData: CreateRequirementParams) {
+    return this.post<Requirement>('/requirements', requirementData)
+  }
+
+  // 查询需求列表（支持分页、筛选条件）
+  getRequirements(params?: { 
+    category?: string; 
+    query?: string; 
+    mine?: boolean; 
+    page?: number; 
+    size?: number; 
+  }) {
+    return this.get<{
+      content: Requirement[];
+      totalElements: number;
+      totalPages: number;
+      size: number;
+      number: number;
+    }>('/requirements', params)
+  }
+
+  // 删除需求
+  deleteRequirement(requirementId: number) {
+    return this.delete(`/requirements/${requirementId}`)
+  }
+
+  // 需求匹配专利（旧接口）
+  matchPatentsForRequirement(requirementId: number) {
+    return this.get<MatchedPatent[]>(`/requirements/${requirementId}/match-patents`)
+  }
+
+  // AI智能匹配专利（新接口）
+  aiMatchPatents(params: { requirement: string; sessionId?: string }) {
+    return this.post<AiPatentSearchResponse>('/ai/chat/patent', params)
+  }
+
+  // 需求匹配专家
+  matchExpertsForRequirement(requirementId: number) {
+    return this.get<MatchedExpert[]>(`/requirements/${requirementId}/match-experts`)
+  }
+
+  // 保存专利匹配结果
+  persistPatentMatches(requirementId: number, params: PersistPatentMatchParams) {
+    return this.post(`/requirements/${requirementId}/match-patents/persist`, params)
+  }
+
+  // 保存专家匹配结果
+  persistExpertMatches(requirementId: number, params: PersistExpertMatchParams) {
+    return this.post(`/requirements/${requirementId}/match-experts/persist`, params)
+  }
+
+  // 个人专利管理方法
+  // 获取公共专利列表（支持分页和类别筛选）
+  getPatents(params?: PatentQueryParams) {
+    return this.get<Pageable<PatentBase>>('/patents', params)
+  }
+
+  // 个人专利管理方法
+  // 获取个人专利列表
+  getUserPatentsList(params?: UserPatentQueryParams) {
+    return this.get<UserPatent[]>('/user-patents', params)
+  }
+
+  // 获取个人专利详情
+  getUserPatentDetail(id: number) {
+    return this.get<UserPatent>(`/user-patents/${id}`)
+  }
+
+  // 创建个人专利
+  createUserPatent(patentData: CreateUserPatentParams) {
+    return this.post<UserPatent>('/user-patents', patentData)
+  }
+
+  // 更新个人专利
+  updateUserPatent(id: number, patentData: UpdateUserPatentParams) {
+    return this.put<UserPatent>(`/user-patents/${id}`, patentData)
+  }
+
+  // 删除个人专利
+  deleteUserPatent(id: number) {
+    return this.delete(`/user-patents/${id}`)
+  }
+
+  // 查询全部转化成果
+  getAllTransformations(params?: {
+    patentSource?: string
+    patentCategory?: string
+    patentPublicNum?: string
+    userPatentId?: number
+    datasetId?: number
+    recordId?: string
+    status?: string
+  }) {
+    return this.get<TransformationResult[]>('/transformations', params)
+  }
+
+  // 创建转化成果记录
+  createTransformation(transformationData: CreateTransformationParams) {
+    return this.post<TransformationResult>('/transformations', transformationData)
+  }
+
+  updateTransformation(id: number, transformationData: CreateTransformationParams) {
+    return this.put<TransformationResult>(`/transformations/${id}`, transformationData)
+  }
+
+  deleteTransformation(id: number) {
+    return this.delete(`/transformations/${id}`)
+  }
+
+  // 生成评估报告
+  generateValuationReport(valuationParams: GenerateValuationParams) {
+    return this.post<ValuationReport>('/valuations', valuationParams)
+  }
+
+  // 查询评估报告列表
+  getValuationReports(queryParams?: QueryValuationParams) {
+    return this.get<ValuationReport[]>('/valuations', queryParams)
+  }
+
+  // ES搜索专利（智能匹配）
+  searchPatentsByES(params: { 
+    query: string; 
+    category?: string; 
+    page?: number; 
+    size?: number; 
+  }) {
+    return this.get<{ total: number; hits: PatentEsHit[] }>('/patents/es/search', params)
+  }
+
+  getPatentEsDetail(datasetId: number, recordId: string | number) {
+    return this.get<PatentEsDetailResponse>('/patents/es/detail', { datasetId, recordId })
+  }
+
+  getPatentEsSummary() {
+    return this.get<PatentEsSummaryResponse>('/patents/es/summary')
+  }
+
+  getPatentDatasets() {
+    return this.get<PatentDataset[]>('/patent-datasets')
+  }
+
+  getPatentCategories() {
+    return this.get<PatentCategoryOption[]>('/patent-categories')
+  }
+
+  searchPatentDataset(datasetId: number, params?: { query?: string; page?: number; size?: number }) {
+    return this.get<PatentDatasetSearchResponse>(`/patent-datasets/${datasetId}/search`, params)
+  }
+
+  getDashboardScreen() {
+    return this.get<DashboardScreenResponse>('/dashboard/screen', undefined, { noCache: true })
+  }
+
+  // 更新评估模型参数
+  updateValuationParam(key: string, paramData: UpdateValuationParam) {
+    return this.put<ApiResponse>(`/valuation-params/${key}`, paramData)
+  }
+
+  // 获取当前用户信息
+  getCurrentUserInfo() {
+    return this.get<FullUserInfo>('/users/me')
+  }
+
+  // 更新用户资料
+  updateUserProfile(profileData: UpdateUserProfileParams) {
+    const data: any = {}
+    if ((profileData as any).nickname !== undefined) data.nickname = (profileData as any).nickname
+    if ((profileData as any).avatarUrl !== undefined) data.avatarUrl = (profileData as any).avatarUrl
+    if ((profileData as any).realName !== undefined) data.realName = (profileData as any).realName
+    if ((profileData as any).idNumber !== undefined) data.idNumber = (profileData as any).idNumber
+    if ((profileData as any).phone !== undefined) data.phone = (profileData as any).phone
+    if ((profileData as any).email !== undefined) data.email = (profileData as any).email
+    return this.put<UserProfile>('/users/me/profile', data)
+  }
+
+  uploadUserAvatar(file: File) {
+    const formData = new FormData()
+    formData.append('file', file)
+    return this.axiosInstance.post<any, AvatarUploadResponse>('/users/me/avatar', formData, {
+      headers: {
+        'Content-Type': 'multipart/form-data'
+      }
+    })
+  }
+}
+
+// 导出API实例
+const api = new ApiService()
+
+export default api
+
+// 认证相关API
+export const authApi = {
+  // 注册
+  register(data: { username: string; password: string; phone?: string; email?: string; nickname?: string }) {
+    return api.post<{ userId: number }>('/auth/register', data)
+  },
+  // 登录
+  login(data: { username: string; password: string }) {
+    return api.post<string>('/auth/login', data)
+  },
+  // 获取当前用户信息
+  getCurrentUser() {
+    return api.get<any>('/users/me', {}, { noCache: true })
+  }
+}
+
+// 专利相关方法
+export const patentApi = {
+  // ES搜索专利（智能匹配）
+  searchPatentsByES: (params: { 
+    query: string; 
+    category?: string; 
+    page?: number; 
+    size?: number; 
+  }) => {
+    return api.searchPatentsByES(params)
+  },
+
+  getPatentDetail: (datasetId: number, recordId: string | number) => {
+    return api.getPatentEsDetail(datasetId, recordId)
+  },
+
+  getPatentSummary: () => {
+    return api.getPatentEsSummary()
+  },
+
+  getPatentDatasets: () => {
+    return api.getPatentDatasets()
+  },
+
+  getPatentCategories: () => {
+    return api.getPatentCategories()
+  },
+
+  searchPatentDataset: (datasetId: number, params?: { query?: string; page?: number; size?: number }) => {
+    return api.searchPatentDataset(datasetId, params)
+  },
+
+  getPatent: async (patentCategory: string, patentPublicNum: string) => {
+    const data = await api.get<{ total: number; hits: PatentEsHit[] }>('/patents/es/search', {
+      query: patentPublicNum,
+      category: patentCategory,
+      page: 0,
+      size: 1
+    })
+    const patent = data?.hits?.[0]
+    if (!patent) {
+      throw new Error('未找到该专利')
+    }
+    if (patent.datasetId && patent.recordId) {
+      return api.getPatentEsDetail(patent.datasetId, patent.recordId)
+    }
+    return patent as PatentBase
+  },
+
+  // 获取公共专利列表（支持分页和类别筛选）
+  getPatents: (params?: PatentQueryParams) => {
+    return api.getPatents(params)
+  },
+
+  // 个人专利管理方法
+  // 获取个人专利列表
+  getUserPatentsList: (params?: UserPatentQueryParams) => {
+    return api.getUserPatentsList(params)
+  },
+
+  // 获取个人专利详情
+  getUserPatentDetail: (id: number) => {
+    return api.getUserPatentDetail(id)
+  },
+
+  // 创建个人专利
+  createUserPatent: (patentData: CreateUserPatentParams) => {
+    return api.createUserPatent(patentData)
+  },
+
+  // 更新个人专利
+  updateUserPatent: (id: number, patentData: UpdateUserPatentParams) => {
+    return api.updateUserPatent(id, patentData)
+  },
+
+  // 删除个人专利
+  deleteUserPatent: (id: number) => {
+    return api.deleteUserPatent(id)
+  }
+}
+
+export const dashboardApi = {
+  getScreenData: () => {
+    return api.getDashboardScreen()
+  }
+}
+// 专家相关方法
+export const expertApi = {
+  // 查询专家
+  getExperts: (params: ExpertQueryParams) => {
+    return api.getExperts(params.query)
+  },
+
+  // 创建专家
+  createExpert: (expertData: Omit<Expert, 'id'>) => {
+    return api.createExpert(expertData)
+  }
+}
+
+// 需求相关方法
+export const requirementApi = {
+  // 创建需求
+  createRequirement: (requirementData: CreateRequirementParams) => {
+    return api.createRequirement(requirementData)
+  },
+
+  // 查询需求列表（支持分页、筛选条件）
+  getRequirements: (params?: { 
+    category?: string; 
+    query?: string; 
+    mine?: boolean; 
+    page?: number; 
+    size?: number; 
+  }) => {
+    return api.getRequirements(params)
+  },
+
+  // 删除需求
+  deleteRequirement: (requirementId: number) => {
+    return api.deleteRequirement(requirementId)
+  },
+
+  // 需求匹配专利
+  matchPatentsForRequirement: (requirementId: number) => {
+    return api.matchPatentsForRequirement(requirementId)
+  },
+
+  // AI智能匹配专利
+  aiMatchPatents: (params: { requirement: string; sessionId?: string }) => {
+    return api.aiMatchPatents(params)
+  },
+
+  // 需求匹配专家
+  matchExpertsForRequirement: (requirementId: number) => {
+    return api.matchExpertsForRequirement(requirementId)
+  },
+
+  // 保存专利匹配结果
+  persistPatentMatches: (requirementId: number, params: PersistPatentMatchParams) => {
+    return api.persistPatentMatches(requirementId, params)
+  },
+
+  // 保存专家匹配结果
+  persistExpertMatches: (requirementId: number, params: PersistExpertMatchParams) => {
+    return api.persistExpertMatches(requirementId, params)
+  }
+}
+
+// 转化成果相关方法
+export const transformationApi = {
+  // 查询全部转化成果
+  getAllTransformations: (params?: {
+    patentSource?: string
+    patentCategory?: string
+    patentPublicNum?: string
+    userPatentId?: number
+    datasetId?: number
+    recordId?: string
+    status?: string
+  }) => {
+    return api.getAllTransformations(params)
+  },
+
+  // 创建转化成果记录
+  createTransformation: (transformationData: CreateTransformationParams) => {
+    return api.createTransformation(transformationData)
+  },
+
+  updateTransformation: (id: number, transformationData: CreateTransformationParams) => {
+    return api.updateTransformation(id, transformationData)
+  },
+
+  deleteTransformation: (id: number) => {
+    return api.deleteTransformation(id)
+  }
+}
+
+// 价值评估相关方法
+export const valuationApi = {
+  // 生成评估报告
+  generateValuationReport: (valuationParams: GenerateValuationParams) => {
+    return api.generateValuationReport(valuationParams)
+  },
+
+  // 查询评估报告列表
+  getValuationReports: (queryParams?: QueryValuationParams) => {
+    return api.getValuationReports(queryParams)
+  },
+
+  // 更新评估模型参数
+  updateValuationParam: (key: string, paramData: UpdateValuationParam) => {
+    return api.updateValuationParam(key, paramData)
+  }
+}
+
+// 用户资料相关方法
+export const profileApi = {
+  // 获取当前用户信息
+  getCurrentUserInfo: () => {
+    return api.getCurrentUserInfo()
+  },
+
+  // 更新用户资料
+  updateUserProfile: (profileData: UpdateUserProfileParams) => {
+    return api.updateUserProfile(profileData)
+  },
+
+  uploadAvatar: (file: File) => {
+    return api.uploadUserAvatar(file)
+  }
+}
+
+// AI聊天相关方法
+export const aiApi = {
+  // AI聊天咨询
+  chat: (requestData: AiChatRequest) => {
+    return api.post<AiChatResponseData>('/ai/chat', requestData)
+  },
+
+  ask: (requestData: PersistedAiChatRequest) => {
+    return api.post<ChatAskResponse>('/chat/ask', requestData)
+  },
+  
+  // 获取用户的所有聊天会话（支持分页）
+  getSessions: (page: number = 1, size: number = 10) => {
+    return api.get<ChatSessionResponse[]>('/chat/sessions', { page, size }, { noCache: true })
+  },
+  
+  // 创建新的聊天会话
+  createSession: (title?: string) => {
+    const requestData: ChatCreateSessionRequest = {
+      title: title || '新对话'
+    }
+    return api.post<ChatSessionResponse>('/chat/sessions', requestData)
+  },
+  
+  // 删除聊天会话
+  deleteSession: (sessionId: number) => {
+    return api.delete(`/chat/sessions/${sessionId}`)
+  },
+  
+  // 更新会话标题
+  updateSessionTitle: (sessionId: number, title: string) => {
+    return api.put<ChatSessionResponse>(`/chat/sessions/${sessionId}/title`, { title })
+  },
+  
+  // 获取会话的所有消息
+  getMessages: (sessionId: number) => {
+    return api.get<ChatMessageResponse[]>(`/chat/sessions/${sessionId}/messages`)
+  }
+}

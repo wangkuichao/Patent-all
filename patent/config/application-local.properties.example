@@ -1,0 +1,25 @@
+# Copy this file to one of the following non-committed locations and fill in
+# the actual local values before starting the backend:
+# 1. patent/patent/application-local.properties
+# 2. patent/patent/config/application-local.properties
+# 3. patent/patent/src/main/resources/application-secrets.properties
+
+DB_URL=jdbc:mysql://localhost:3306/patent?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true&characterEncoding=utf8
+DB_USERNAME=root
+DB_PASSWORD=replace-with-your-local-password
+DB_DRIVER=com.mysql.cj.jdbc.Driver
+
+ES_ENABLED=true
+ES_URIS=http://localhost:9200
+ES_USERNAME=
+ES_PASSWORD=
+
+JWT_SECRET=change-me
+JWT_EXP_MS=86400000
+
+DASHSCOPE_API_KEY=replace-with-your-dashscope-key
+DASHSCOPE_APP_ID=
+DASHSCOPE_APP_ID_PATENT=
+DASHSCOPE_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions
+DASHSCOPE_MODEL=deepseek-v3.2
+DASHSCOPE_TIMEOUT_MS=60000
